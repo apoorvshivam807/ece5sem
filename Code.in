@@ -1,0 +1,347 @@
+/*
+ * 8051 EVM - schematic-matched safe prototype
+ * Target: 89V51RD2 / 8051 family, Keil C51, 11.0592 MHz crystal
+ *
+ * BOARD LCD (page 2 of user's schematic):
+ *   D4=P1.0, D5=P1.1, D6=P1.2, D7=P1.3, EN=P1.4, RS=P1.5, RW=GND
+ * BOARD LED BANK (page 2): P2.0..P2.3 -> LED1..LED4 via U4 (74245)
+ * BUZZER (page 4): P1.7 -> Q4 -> buzzer, active HIGH
+ *
+ * IMPORTANT SAFETY:
+ * - P1.0/P1.1 are ALSO EEPROM SDA / RTC SCL (page 1). LCD traffic toggles
+ *   these lines. Remove/isolate U2 (AT24Cxxx) AND U3 (DS1307) or disconnect
+ *   their SDA/SCL bus before using the onboard LCD. Do not use I2C in this build.
+ * - Keypad matrix is buffered by U9=74244 (page 3), a one-way buffer. It is
+ *   not a proper bidirectional matrix interface as drawn. Use direct momentary
+ *   buttons from CN1/PORT0 pins to GND as specified below; do not rely on SW6-21.
+ * - Port 0 is open-drain: RP1 pull-ups must be present. Keep ADC_ON, DIP_ON,
+ *   KPAD_ON OFF to avoid peripheral contention. Keep 7SEG_ON and STP_ON OFF;
+ *   set LED_ON ON.
+ * - Votes are RAM-only. Reset/power loss clears them. This is a demo, not a
+ *   secure or certified election system. A physical voter cannot be identified
+ *   or prevented from voting again by this prototype.
+ *
+ * DIRECT BUTTONS (momentary, each button connects its P0 pin to GND):
+ *   P0.0 Candidate A    P0.1 Candidate B    P0.2 Candidate C
+ *   P0.3 Candidate D    P0.4 CONFIRM        P0.5 CANCEL
+ *   P0.6 ADMIN          P0.7 unused
+ * Admin PIN: 1,2,3,4 using candidate buttons A,B,C,D (default demo PIN).
+ * Admin menu: A=Open polling, B=Results, C=Close polling, D=Clear results.
+ * Clear requires a second confirmation (CONFIRM).
+ */
+#include <REGX51.H>
+
+typedef unsigned char u8;
+typedef unsigned int  u16;
+
+/* LCD */
+sbit LCD_D4 = P1^0;
+sbit LCD_D5 = P1^1;
+sbit LCD_D6 = P1^2;
+sbit LCD_D7 = P1^3;
+sbit LCD_EN = P1^4;
+sbit LCD_RS = P1^5;
+
+/* Onboard buzzer */
+sbit BUZZER = P1^7;
+
+#define BTN_PORT P0
+#define BTN_A       0x01
+#define BTN_B       0x02
+#define BTN_C       0x04
+#define BTN_D       0x08
+#define BTN_CONFIRM 0x10
+#define BTN_CANCEL  0x20
+#define BTN_ADMIN   0x40
+
+u16 votes[4] = {0,0,0,0};
+u16 total_votes = 0;
+bit polling_open = 0;
+bit selection_active = 0;
+u8 selected = 0;
+u8 failed_pins = 0;
+
+void delay_ms(u16 ms)
+{
+    u16 i, j;
+    for(i=0; i<ms; i++)
+        for(j=0; j<120; j++);
+}
+
+/* LCD 4-bit interface: nibble bit0..3 -> D4..D7 */
+void lcd_pulse(void)
+{
+    LCD_EN = 1; delay_ms(1);
+    LCD_EN = 0; delay_ms(1);
+}
+
+void lcd_nibble(u8 n)
+{
+    LCD_D4 = (n & 0x01) ? 1 : 0;
+    LCD_D5 = (n & 0x02) ? 1 : 0;
+    LCD_D6 = (n & 0x04) ? 1 : 0;
+    LCD_D7 = (n & 0x08) ? 1 : 0;
+    lcd_pulse();
+}
+
+void lcd_write(u8 value, bit is_data)
+{
+    LCD_RS = is_data;
+    lcd_nibble(value >> 4);
+    lcd_nibble(value & 0x0F);
+    if(value == 0x01 || value == 0x02) delay_ms(2);
+}
+
+void lcd_cmd(u8 c) { lcd_write(c, 0); }
+void lcd_data(u8 d) { lcd_write(d, 1); }
+void lcd_clear(void) { lcd_cmd(0x01); }
+
+void lcd_init(void)
+{
+    LCD_EN = 0; LCD_RS = 0;
+    delay_ms(30);
+    lcd_nibble(0x03); delay_ms(5);
+    lcd_nibble(0x03); delay_ms(2);
+    lcd_nibble(0x03); delay_ms(2);
+    lcd_nibble(0x02); delay_ms(2);
+    lcd_cmd(0x28); /* 4-bit, 2-line, 5x8 */
+    lcd_cmd(0x0C); /* display on, cursor off */
+    lcd_cmd(0x06); /* increment */
+    lcd_clear();
+}
+
+void lcd_goto(u8 row, u8 col)
+{
+    lcd_cmd((row ? 0xC0 : 0x80) + col);
+}
+
+void lcd_print(char *s)
+{
+    while(*s) lcd_data((u8)*s++);
+}
+
+void lcd_num(u16 n)
+{
+    char b[5];
+    u8 i=0;
+    if(n==0) { lcd_data('0'); return; }
+    while(n && i<5) { b[i++] = (char)('0' + n%10); n/=10; }
+    while(i) lcd_data((u8)b[--i]);
+}
+
+void beep(void)
+{
+    BUZZER = 1; delay_ms(90); BUZZER = 0;
+}
+
+void error_beep(void)
+{
+    BUZZER = 1; delay_ms(300); BUZZER = 0;
+}
+
+/* P2 LEDs are active-HIGH according to U4/LED/resistor schematic. */
+void leds_off(void) { P2 = 0x00; }
+void show_candidate_led(u8 c)
+{
+    leds_off();
+    if(c>=1 && c<=4) P2 = (u8)(1 << (c-1));
+}
+
+/* Read direct active-low buttons on P0. RP1 pull-ups must be fitted. */
+u8 buttons_raw(void)
+{
+    BTN_PORT = 0xFF; /* release Port 0; open-drain input with pull-ups */
+    return (u8)(~BTN_PORT & 0x7F);
+}
+
+u8 buttons_debounced(void)
+{
+    u8 a, b;
+    a = buttons_raw();
+    if(a == 0) return 0;
+    delay_ms(25);
+    b = buttons_raw();
+    if(a != b) return 0;
+    /* Wait until all buttons released; one key per action. */
+    while(buttons_raw() != 0) delay_ms(5);
+    delay_ms(15);
+    return a;
+}
+
+char key_to_digit(u8 b)
+{
+    if(b & BTN_A) return '1';
+    if(b & BTN_B) return '2';
+    if(b & BTN_C) return '3';
+    if(b & BTN_D) return '4';
+    return 0;
+}
+
+void home_screen(void)
+{
+    lcd_clear(); lcd_goto(0,0); lcd_print("EVM 8051 DEMO");
+    lcd_goto(1,0);
+    if(polling_open) { lcd_print("VOTE TOTAL:"); lcd_num(total_votes); }
+    else lcd_print("POLLING CLOSED");
+}
+
+void result_screen(void)
+{
+    u8 i;
+    lcd_clear();
+    lcd_goto(0,0); lcd_print("A:"); lcd_num(votes[0]);
+    lcd_print(" B:"); lcd_num(votes[1]);
+    lcd_goto(1,0); lcd_print("C:"); lcd_num(votes[2]);
+    lcd_print(" D:"); lcd_num(votes[3]);
+    delay_ms(2500);
+    lcd_clear(); lcd_goto(0,0); lcd_print("TOTAL VOTES:");
+    lcd_goto(1,0); lcd_num(total_votes);
+    delay_ms(2500);
+    (void)i;
+}
+
+void cast_vote(void)
+{
+    if(selected < 1 || selected > 4) return;
+    if(votes[selected-1] == 65535 || total_votes == 65535)
+    {
+        lcd_clear(); lcd_print("COUNTER FULL"); error_beep(); delay_ms(1500);
+        selection_active = 0; leds_off(); home_screen(); return;
+    }
+    votes[selected-1]++;
+    total_votes++;
+    selection_active = 0;
+    show_candidate_led(selected);
+    beep();
+    lcd_clear(); lcd_goto(0,0); lcd_print("VOTE CAST OK");
+    lcd_goto(1,0); lcd_print("Total: "); lcd_num(total_votes);
+    delay_ms(1300);
+    leds_off(); home_screen();
+}
+
+bit admin_login(void)
+{
+    char pin[4] = {'1','2','3','4'};
+    char got;
+    u8 i, b;
+    lcd_clear(); lcd_goto(0,0); lcd_print("ADMIN PIN:");
+    lcd_goto(1,0); lcd_print("Enter A-D");
+    for(i=0; i<4; i++)
+    {
+        while(1)
+        {
+            b = buttons_debounced();
+            if(b & BTN_CANCEL) { lcd_clear(); lcd_print("Cancelled"); delay_ms(700); return 0; }
+            got = key_to_digit(b);
+            if(got) break;
+        }
+        lcd_goto(1,i); lcd_data('*');
+        if(got != pin[i])
+        {
+            failed_pins++;
+            lcd_clear(); lcd_print("WRONG PIN"); error_beep(); delay_ms(1000);
+            if(failed_pins >= 3)
+            {
+                lcd_clear(); lcd_print("LOCKED UNTIL RESET");
+                while(1) { BUZZER=0; }
+            }
+            return 0;
+        }
+    }
+    failed_pins = 0;
+    return 1;
+}
+
+void admin_menu(void)
+{
+    u8 b;
+    if(!admin_login()) { home_screen(); return; }
+    lcd_clear(); lcd_goto(0,0); lcd_print("A:OPEN B:RESULT");
+    lcd_goto(1,0); lcd_print("C:CLOSE D:CLEAR");
+    while(1)
+    {
+        b = buttons_debounced();
+        if(b & BTN_CANCEL) { home_screen(); return; }
+        if(b & BTN_A)
+        {
+            polling_open = 1; lcd_clear(); lcd_print("POLLING OPEN"); beep(); delay_ms(900);
+        }
+        else if(b & BTN_B) result_screen();
+        else if(b & BTN_C)
+        {
+            polling_open = 0; selection_active = 0; leds_off();
+            lcd_clear(); lcd_print("POLLING CLOSED"); error_beep(); delay_ms(900);
+        }
+        else if(b & BTN_D)
+        {
+            lcd_clear(); lcd_goto(0,0); lcd_print("CLEAR ALL VOTES?");
+            lcd_goto(1,0); lcd_print("CONFIRM=YES CANCEL");
+            while(1)
+            {
+                b = buttons_debounced();
+                if(b & BTN_CANCEL) break;
+                if(b & BTN_CONFIRM)
+                {
+                    votes[0]=votes[1]=votes[2]=votes[3]=0;
+                    total_votes=0; selection_active=0; leds_off();
+                    lcd_clear(); lcd_print("RESULTS CLEARED"); beep(); delay_ms(1000); break;
+                }
+            }
+        }
+        lcd_clear(); lcd_goto(0,0); lcd_print("A:OPEN B:RESULT");
+        lcd_goto(1,0); lcd_print("C:CLOSE D:CLEAR");
+    }
+}
+
+void main(void)
+{
+    u8 b;
+    P0 = 0xFF; /* direct button input; external pull-ups required */
+    P1 = 0xFF;
+    P2 = 0x00;
+    P3 = 0xFF;
+    BUZZER = 0;
+    leds_off();
+    lcd_init();
+    lcd_clear(); lcd_goto(0,0); lcd_print("8051 EVM READY");
+    lcd_goto(1,0); lcd_print("ADMIN TO START");
+    delay_ms(1200);
+    home_screen();
+
+    while(1)
+    {
+        b = buttons_debounced();
+        if(b == 0) continue;
+        if(b & BTN_ADMIN)
+        {
+            selection_active = 0; leds_off(); admin_menu(); home_screen();
+            continue;
+        }
+        if(!polling_open)
+        {
+            lcd_clear(); lcd_print("POLLING CLOSED"); error_beep(); delay_ms(700); home_screen();
+            continue;
+        }
+        if(b & BTN_A) selected=1;
+        else if(b & BTN_B) selected=2;
+        else if(b & BTN_C) selected=3;
+        else if(b & BTN_D) selected=4;
+        else if(b & BTN_CANCEL)
+        {
+            selection_active=0; leds_off(); home_screen(); continue;
+        }
+        else if(b & BTN_CONFIRM)
+        {
+            if(selection_active) cast_vote();
+            else { lcd_clear(); lcd_print("SELECT A-D FIRST"); error_beep(); delay_ms(800); home_screen(); }
+            continue;
+        }
+        else continue;
+
+        selection_active=1;
+        show_candidate_led(selected);
+        lcd_clear(); lcd_goto(0,0); lcd_print("CANDIDATE "); lcd_data((u8)('A'+selected-1));
+        lcd_goto(1,0); lcd_print("CONFIRM / CANCEL");
+        beep();
+    }
+}
