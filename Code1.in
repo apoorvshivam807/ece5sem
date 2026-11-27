@@ -1,0 +1,453 @@
+/*
+ * SMVDU EVM - 8051 (89V51RD2) simple switch voting
+ * Compiler: Keil C51
+ * Clock assumed: 11.0592 MHz
+ *
+ * Board wiring from schematic:
+ *   LCD 4-bit: P1.0-P1.3 = D4-D7, P1.4=EN, P1.5=RS, RW=GND
+ *   Switch bank SW28-SW35 -> DIP1-DIP8 -> P0.0-P0.7 (via U10/74245)
+ *   7-segment: P2.0-P2.7 = A,B,C,D,E,F,G,DP (common cathode)
+ *              P3.6 = digit 1 select, P3.7 = digit 2 select
+ *   DIP_ON enable switch SW27 must be ON
+ *   7SEG_ON enable switch SW24 must be ON
+ *
+ * Switch meanings (switch HIGH position = active):
+ *   SW28/P0.0 Candidate A
+ *   SW29/P0.1 Candidate B
+ *   SW30/P0.2 Candidate C
+ *   SW31/P0.3 Candidate D
+ *   SW32/P0.4 unused
+ *   SW33/P0.5 unused
+ *   SW34/P0.6 results mode (vote input disabled while ON)
+ *   SW35/P0.7 NOTA
+ *
+ * Each vote switch is edge-triggered and debounced. Return it to LOW
+ * before another vote. If more than one vote switch rises together,
+ * the input is rejected. Counts are RAM-only and reset on power/reset.
+ */
+
+#include <REG51.H>
+
+typedef unsigned char u8;
+typedef unsigned int  u16;
+
+/* LCD pins */
+sbit LCD_D4 = P1^0;
+sbit LCD_D5 = P1^1;
+sbit LCD_D6 = P1^2;
+sbit LCD_D7 = P1^3;
+sbit LCD_EN = P1^4;
+sbit LCD_RS = P1^5;
+
+/* 7-segment digit enables */
+sbit DIGIT1 = P3^6;
+sbit DIGIT2 = P3^7;
+
+#define SW_A       0x01
+#define SW_B       0x02
+#define SW_C       0x04
+#define SW_D       0x08
+#define SW_RESULT  0x40
+#define SW_NOTA    0x80
+#define SW_VOTE    0x8F
+
+volatile u16 ms_ticks = 0;
+volatile u8 seg_left = 0x3F;   /* display 0 */
+volatile u8 seg_right = 0x3F;
+volatile u8 mux_digit = 0;
+
+/* A,B,C,D,NOTA */
+volatile u16 votes[5] = {0,0,0,0,0};
+volatile u16 total_votes = 0;
+
+u8 stable_switches = 0;
+u8 raw_previous = 0;
+u8 debounce_count[8] = {0,0,0,0,0,0,0,0};
+u8 result_index = 0;
+u16 result_elapsed = 0;
+
+u8 code seg_table[10] = {
+    0x3F, 0x06, 0x5B, 0x4F, 0x66,
+    0x6D, 0x7D, 0x07, 0x7F, 0x6F
+};
+
+/* ---------- Timer 0: ~1 ms tick and 7-segment multiplex ---------- */
+void timer0_isr(void) interrupt 1 using 1
+{
+    TH0 = 0xFC;
+    TL0 = 0x66;
+    ms_ticks++;
+
+    DIGIT1 = 0;
+    DIGIT2 = 0;
+
+    if (mux_digit == 0) {
+        P2 = seg_left;
+        DIGIT1 = 1;
+        mux_digit = 1;
+    } else {
+        P2 = seg_right;
+        DIGIT2 = 1;
+        mux_digit = 0;
+    }
+}
+
+u16 millis_now(void)
+{
+    u16 t;
+    EA = 0;
+    t = ms_ticks;
+    EA = 1;
+    return t;
+}
+
+void wait_ms(u16 ms)
+{
+    u16 start = millis_now();
+    while ((u16)(millis_now() - start) < ms) {
+        /* Timer ISR continues refreshing the 7-segment display. */
+    }
+}
+
+/* ---------- LCD low-level ---------- */
+void lcd_pulse(void)
+{
+    LCD_EN = 1;
+    wait_ms(1);
+    LCD_EN = 0;
+    wait_ms(1);
+}
+
+void lcd_write4(u8 nibble)
+{
+    LCD_D4 = (nibble >> 0) & 1;
+    LCD_D5 = (nibble >> 1) & 1;
+    LCD_D6 = (nibble >> 2) & 1;
+    LCD_D7 = (nibble >> 3) & 1;
+    lcd_pulse();
+}
+
+void lcd_send(u8 value, u8 is_data)
+{
+    LCD_RS = is_data;
+    lcd_write4(value >> 4);
+    lcd_write4(value & 0x0F);
+    wait_ms(2);
+}
+
+void lcd_cmd(u8 cmd)
+{
+    lcd_send(cmd, 0);
+}
+
+void lcd_data(u8 dat)
+{
+    lcd_send(dat, 1);
+}
+
+void lcd_init(void)
+{
+    LCD_RS = 0;
+    LCD_EN = 0;
+    wait_ms(20);
+    lcd_write4(0x03);
+    wait_ms(5);
+    lcd_write4(0x03);
+    wait_ms(2);
+    lcd_write4(0x03);
+    lcd_write4(0x02);          /* 4-bit mode */
+    lcd_cmd(0x28);             /* 2 lines, 5x8 */
+    lcd_cmd(0x0C);             /* display ON, cursor OFF */
+    lcd_cmd(0x06);             /* entry increment */
+    lcd_cmd(0x01);             /* clear */
+    wait_ms(3);
+}
+
+void lcd_goto(u8 row, u8 col)
+{
+    lcd_cmd((row == 0 ? 0x80 : 0xC0) + col);
+}
+
+void lcd_puts(char code *s)
+{
+    while (*s) lcd_data(*s++);
+}
+
+void lcd_put_u16(u16 n)
+{
+    char buf[5];
+    u8 i = 0;
+    if (n == 0) {
+        lcd_data('0');
+        return;
+    }
+    while (n && i < 5) {
+        buf[i++] = (char)('0' + (n % 10));
+        n /= 10;
+    }
+    while (i) lcd_data(buf[--i]);
+}
+
+void lcd_line_clear(u8 row)
+{
+    u8 i;
+    lcd_goto(row, 0);
+    for (i = 0; i < 16; i++) lcd_data(' ');
+    lcd_goto(row, 0);
+}
+
+/* ---------- 7-segment output ---------- */
+void set_7seg_number(u16 n)
+{
+    u8 tens, ones;
+    if (n > 99) n = 99;       /* two-digit display; full count remains on LCD */
+    tens = (u8)(n / 10);
+    ones = (u8)(n % 10);
+    seg_left = seg_table[tens];
+    seg_right = seg_table[ones];
+}
+
+void set_7seg_blank(void)
+{
+    seg_left = 0x00;
+    seg_right = 0x00;
+}
+
+/* ---------- Switch input / debounce ---------- */
+u8 read_switch_bank(void)
+{
+    P0 = 0xFF;                /* release 8051 Port 0 for input */
+    return P0;                /* U10/74245 input path; switch HIGH = logic 1 */
+}
+
+void init_switch_debounce(void)
+{
+    u8 s = read_switch_bank();
+    u8 i;
+    stable_switches = s;
+    raw_previous = s;
+    for (i = 0; i < 8; i++) debounce_count[i] = 0;
+}
+
+/* Call every 10 ms. Returns bits that changed stably LOW->HIGH. */
+u8 sample_switches(void)
+{
+    u8 raw = read_switch_bank();
+    u8 changed_up = 0;
+    u8 i;
+
+    for (i = 0; i < 8; i++) {
+        u8 mask = (u8)(1u << i);
+        u8 raw_bit = raw & mask;
+        u8 prev_bit = raw_previous & mask;
+
+        if (raw_bit == prev_bit) {
+            if (debounce_count[i] < 3) debounce_count[i]++;
+        } else {
+            debounce_count[i] = 0;
+            if (raw_bit) raw_previous |= mask;
+            else raw_previous &= (u8)~mask;
+        }
+
+        if (debounce_count[i] >= 3) {
+            u8 stable_bit = stable_switches & mask;
+            if (raw_bit != stable_bit) {
+                if (raw_bit) changed_up |= mask;
+                if (raw_bit) stable_switches |= mask;
+                else stable_switches &= (u8)~mask;
+            }
+        }
+    }
+    return changed_up;
+}
+
+/* ---------- User interface ---------- */
+void show_vote_options(void)
+{
+    lcd_cmd(0x01);
+    wait_ms(2);
+    lcd_goto(0,0);
+    lcd_puts("A  B  C  D  NOTA");
+    lcd_goto(1,0);
+    lcd_puts("SW28-31     SW35");
+}
+
+void show_total_screen(void)
+{
+    lcd_cmd(0x01);
+    wait_ms(2);
+    lcd_goto(0,0);
+    lcd_puts("SMVDU EVM READY");
+    lcd_goto(1,0);
+    lcd_puts("TOTAL VOTES: ");
+    lcd_put_u16(total_votes);
+}
+
+void show_vote_cast(u8 candidate)
+{
+    char name;
+    if (candidate == 0) name = 'A';
+    else if (candidate == 1) name = 'B';
+    else if (candidate == 2) name = 'C';
+    else if (candidate == 3) name = 'D';
+    else name = 'N';
+
+    lcd_cmd(0x01);
+    wait_ms(2);
+    lcd_goto(0,0);
+    lcd_puts("VOTE CAST: ");
+    lcd_data(name);
+    lcd_goto(1,0);
+    lcd_puts("TOTAL: ");
+    lcd_put_u16(total_votes);
+}
+
+void show_result_candidate(u8 idx)
+{
+    char name;
+    if (idx == 0) name = 'A';
+    else if (idx == 1) name = 'B';
+    else if (idx == 2) name = 'C';
+    else if (idx == 3) name = 'D';
+    else name = 'N';
+
+    lcd_cmd(0x01);
+    wait_ms(2);
+    lcd_goto(0,0);
+    lcd_puts("RESULT ");
+    lcd_data(name);
+    if (idx == 4) lcd_puts(" (NOTA)");
+    lcd_goto(1,0);
+    lcd_puts("VOTES: ");
+    lcd_put_u16(votes[idx]);
+    set_7seg_number(votes[idx]);
+}
+
+
+/* ---------- Vote handling ---------- */
+void cast_vote(u8 idx)
+{
+    if (total_votes == 65535 || votes[idx] == 65535) {
+        lcd_cmd(0x01);
+        wait_ms(2);
+        lcd_puts("COUNT LIMIT");
+        lcd_goto(1,0);
+        lcd_puts("VOTE NOT ADDED");
+        return;
+    }
+
+    votes[idx]++;
+    total_votes++;
+    set_7seg_number(total_votes);
+    show_vote_cast(idx);
+    wait_ms(700);
+    show_vote_options();
+}
+
+void handle_vote_events(u8 events)
+{
+    u8 candidate_events = events & SW_VOTE;
+    u8 count = 0;
+    u8 idx = 0;
+    u8 i;
+
+    /* Do not cast while SW34/results mode is active. */
+    if (stable_switches & SW_RESULT) return;
+
+    for (i = 0; i < 4; i++) {
+        if (candidate_events & (u8)(1u << i)) {
+            count++;
+            idx = i;
+        }
+    }
+
+    if (candidate_events & SW_NOTA) {
+        count++;
+        idx = 4;
+    }
+
+    /* Exactly one rising vote switch is accepted. */
+    if (count == 1) cast_vote(idx);
+    else if (count > 1) {
+        lcd_cmd(0x01);
+        wait_ms(2);
+        lcd_puts("ONE SWITCH ONLY");
+        lcd_goto(1,0);
+        lcd_puts("VOTE NOT COUNTED");
+        wait_ms(700);
+        show_vote_options();
+    }
+}
+
+/* ---------- Main ---------- */
+void main(void)
+{
+    u16 last_sample;
+    u16 last_result_step;
+    u8 events;
+    u8 results_was_on = 0;
+
+    P0 = 0xFF;
+    P1 = 0x00;
+    P2 = 0x00;
+    P3 = 0x00;
+
+    /* Timer 0 mode 1, 1 ms reload for 11.0592 MHz crystal */
+    TMOD = (TMOD & 0xF0) | 0x01;
+    TH0 = 0xFC;
+    TL0 = 0x66;
+    ET0 = 1;
+    EA = 1;
+    TR0 = 1;
+
+    set_7seg_number(0);
+    lcd_init();
+
+    lcd_cmd(0x01);
+    wait_ms(2);
+    lcd_goto(0,0);
+    lcd_puts("SMVDU EVM");
+    lcd_goto(1,0);
+    lcd_puts("WELCOME");
+    wait_ms(2000);
+
+    show_vote_options();
+    init_switch_debounce();
+
+    last_sample = millis_now();
+    last_result_step = millis_now();
+
+    while (1) {
+        u16 now = millis_now();
+
+        if ((u16)(now - last_sample) >= 10) {
+            last_sample = now;
+            events = sample_switches();
+
+            if (stable_switches & SW_RESULT) {
+                if (!results_was_on) {
+                    result_index = 0;
+                    show_result_candidate(result_index);
+                    last_result_step = now;
+                    results_was_on = 1;
+                }
+                if ((u16)(now - last_result_step) >= 2000) {
+                    last_result_step = now;
+                    result_index++;
+                    if (result_index >= 5) result_index = 0;
+                    show_result_candidate(result_index);
+                }
+            } else {
+                if (results_was_on) {
+                    results_was_on = 0;
+                    set_7seg_number(total_votes);
+                    show_vote_options();
+                }
+                handle_vote_events(events);
+                if (!(stable_switches & SW_RESULT)) {
+                    set_7seg_number(total_votes);
+                }
+            }
+        }
+    }
+}
